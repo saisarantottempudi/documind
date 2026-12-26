@@ -63,8 +63,8 @@ ollama:
 chromadb:
   enabled: true
   image:
-    repository: chromadb/chroma
-    tag: latest
+    repository: ghcr.io/saisarantottempudi/documind
+    tag: chroma-1.5.9
   resources:
     requests:
       cpu: 100m

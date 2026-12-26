@@ -92,7 +92,7 @@ It is also a **complete DevOps reference project** built from the ground up in 1
 | 2 | FastAPI + LangChain RAG application (full ML core) | `app/` |
 | 3 | pytest unit + integration test suite | `tests/` |
 | 4 | Multi-stage Dockerfile + Docker Compose full stack | `docker/`, `docker-compose.yml` |
-| 5 | GitHub Actions CI: lint→test→build→push GHCR→Trivy | `.github/workflows/ci.yml` |
+| 5 | GitHub Actions CI: lint→test→build→Trivy→push GHCR | `.github/workflows/ci.yml` |
 | 6 | k3d cluster config + raw Kubernetes manifests | `k8s/` |
 | 7 | Helm chart (parameterised, Bitnami Redis subchart) | `helm/documind/` |
 | 8 | Terraform IaC: cluster + nginx + prometheus + app | `terraform/` |
@@ -122,6 +122,28 @@ git clone https://github.com/saisarantottempudi/documind
 cd documind
 bash scripts/setup.sh        # creates .venv, runs tests, confirms deps
 ```
+
+### Upgrading a previous installation
+
+Back up your collection before replacing any containers. Older manifests mounted
+`/chroma/.chroma/index`, but the upstream Rust server can write to `/data` inside
+the container. Check both locations while the old container is still available.
+Copy a consistent backup to a separate volume and verify document counts before
+cutover. The new server mounts the existing named volume at `/data` and runs as
+UID/GID 10001. Ensure that user can write to the volume. Do not independently
+migrate two stores into the same directory.
+
+The API uses Chroma HTTP v2, the default tenant and database, and the existing
+`CHROMA_COLLECTION` name. Embeddings stay in the API. The server runs the Rust
+binary from a digest-pinned upstream image. Rebuild both services and recreate
+old Python environments so unused packages are removed. The production Helm
+chart uses the `chroma-1.5.9` companion tag in the same registry as the API.
+For a private registry, configure pull access before deployment.
+
+CI checks both container images together, reports the API scan to GitHub and
+blocks publication if Trivy finds any critical vulnerability in either image.
+The runtime dependency test also rejects `chromadb`, `langchain-chroma` and
+`orjson`. Only pushes to main publish images. Cluster deployment remains manual.
 
 ### 2 — Local development (Docker Compose)
 
@@ -232,10 +254,10 @@ kubectl apply -f k8s/resource-quota.yaml
 
 | Layer | Technology | Version |
 |-------|-----------|---------|
-| ML Orchestration | LangChain | 0.3 |
+| ML Orchestration | LangChain Core | 1.x |
 | LLM | Ollama + llama3.2:3b | local |
 | Embeddings | sentence-transformers all-MiniLM-L6-v2 | 3.3 |
-| Vector Store | ChromaDB | 0.5 |
+| Vector Store | Chroma Rust server over HTTP v2 | 1.5.9 |
 | Cache | Redis | 7 |
 | API | FastAPI + Uvicorn | 0.115 |
 | Containerisation | Docker (multi-stage) | 28 |
@@ -349,7 +371,7 @@ documind/
 │   ├── setup.sh               ← one-shot local setup
 │   └── deploy.sh              ← helm upgrade wrapper
 └── .github/workflows/
-    ├── ci.yml                  ← lint, test, build, push, trivy
+    ├── ci.yml                  ← lint, test, build, scan, push
     ├── cd.yml                  ← helm deploy on main
     └── pr-checks.yml           ← size label + dep review
 ```

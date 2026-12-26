@@ -3,31 +3,13 @@ FROM python:3.11-slim AS builder
 
 WORKDIR /build
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential curl \
-    && rm -rf /var/lib/apt/lists/*
-
-# Install all runtime deps into /install so the runtime stage stays slim
+# Resolve the same dependencies as development, without the CUDA runtime.
 COPY pyproject.toml .
-RUN pip install --upgrade pip --quiet && \
-    pip install --prefix=/install --quiet \
-        "fastapi>=0.115.0" \
-        "uvicorn[standard]>=0.32.0" \
-        "pydantic>=2.10.0" \
-        "pydantic-settings>=2.7.0" \
-        "langchain>=0.3.0" \
-        "langchain-community>=0.3.0" \
-        "langchain-text-splitters>=0.3.0" \
-        "langchain-ollama>=0.2.0" \
-        "langchain-chroma>=0.1.0" \
-        "chromadb>=0.5.0" \
-        "sentence-transformers>=3.3.0" \
-        "pypdf>=5.1.0" \
-        "python-multipart>=0.0.18" \
-        "redis>=5.2.0" \
-        "prometheus-fastapi-instrumentator>=7.0.0" \
-        "structlog>=24.4.0" \
-        "httpx>=0.28.0"
+RUN python -c "import tomllib; print(chr(10).join(tomllib.load(open('pyproject.toml','rb'))['project']['dependencies']))" > requirements.txt \
+    && python -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch \
+    && /opt/venv/bin/pip install --no-cache-dir -r requirements.txt \
+    && /opt/venv/bin/pip check
 
 # ── Stage 2: runtime ───────────────────────────────────────────────────────────
 FROM python:3.11-slim AS runtime
@@ -38,7 +20,13 @@ RUN groupadd -r documind && useradd -r -g documind -s /sbin/nologin documind
 WORKDIR /app
 
 # Copy installed packages from builder
-COPY --from=builder /install /usr/local
+COPY --from=builder /opt/venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+# Torch needs setuptools. Upgrade its vendored libraries in both environments.
+RUN /usr/local/bin/python -m pip install --no-cache-dir setuptools==84.2.1 \
+    && python -m pip install --no-cache-dir setuptools==84.2.1 \
+    && python -m pip check \
+    && python -c "import importlib.metadata as m; assert not {'orjson', 'chromadb', 'langchain-chroma'}.intersection(d.name.lower() for d in m.distributions())"
 
 # Copy application code
 COPY app/ ./app/

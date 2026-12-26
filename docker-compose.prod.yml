@@ -1,5 +1,3 @@
-version: "3.9"
-
 # ── Production overrides ────────────────────────────────────────────────────────
 # docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 
@@ -9,12 +7,12 @@ services:
       context: .
       dockerfile: docker/Dockerfile    # production multi-stage image
     image: ghcr.io/saisarantottempudi/documind:latest
-    volumes: []                         # no hot-reload volume mount
+    volumes: !reset []                         # no hot-reload volume mount
     environment:
       APP_ENV: production
       LOG_LEVEL: info
     deploy:
-      replicas: 3
+      replicas: 1  # A single local host port. Use Helm to scale out.
       resources:
         limits:
           cpus: "1.0"

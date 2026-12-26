@@ -20,6 +20,8 @@ metadata:
     app: chromadb
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: chromadb
@@ -28,6 +30,9 @@ spec:
       labels:
         app: chromadb
     spec:
+      securityContext:
+        fsGroup: 10001
+        runAsNonRoot: true
       containers:
         - name: chromadb
           image: "{{ .Values.chromadb.image.repository }}:{{ .Values.chromadb.image.tag }}"
@@ -37,10 +42,10 @@ spec:
             {{- toYaml .Values.chromadb.resources | nindent 12 }}
           volumeMounts:
             - name: chroma-storage
-              mountPath: /chroma/.chroma/index
+              mountPath: /data
           livenessProbe:
             httpGet:
-              path: /api/v1/heartbeat
+              path: /api/v2/heartbeat
               port: 8000
             initialDelaySeconds: 15
             periodSeconds: 20

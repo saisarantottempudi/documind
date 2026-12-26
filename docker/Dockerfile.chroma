@@ -1,0 +1,7 @@
+FROM chromadb/chroma:1.5.9@sha256:1e0b73a187a28757c572acba508c46f48c9e8b0acaf5c20e6d95cdedce1acdf6 AS upstream
+FROM debian:trixie-slim
+COPY --from=upstream /usr/local/bin/chroma /usr/local/bin/chroma
+COPY --from=upstream /config.yaml /config.yaml
+RUN mkdir -p /data && chown 10001:10001 /data
+USER 10001:10001
+ENTRYPOINT ["chroma","run","/config.yaml"]

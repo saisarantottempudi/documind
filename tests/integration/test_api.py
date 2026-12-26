@@ -17,7 +17,6 @@ def client():
     # Patch heavy service initialisations before importing app
     with (
         patch("app.services.embedder.HuggingFaceEmbeddings"),
-        patch("app.services.vectorstore.get_vectorstore"),
         patch("app.services.cache._get_client"),
     ):
         from app.main import app

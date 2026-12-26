@@ -1,78 +1,146 @@
-from langchain_chroma import Chroma
+"""Use Chroma's v2 HTTP interface. The API never loads Chroma's Python runtime."""
+
+from contextlib import contextmanager
+from math import sqrt
+from uuid import UUID
+
+import httpx
 from langchain_core.documents import Document
 
 from app.core.config import settings
 from app.core.logging import logger
 from app.services.embedder import get_embeddings
 
+_COLLECTIONS = "tenants/default_tenant/databases/default_database/collections"
 
-def get_vectorstore() -> Chroma:
-    return Chroma(
-        collection_name=settings.chroma_collection,
-        embedding_function=get_embeddings(),
-        client_settings=_chroma_client_settings(),
+
+def _client(timeout: float = 30) -> httpx.Client:
+    return httpx.Client(
+        base_url=f"http://{settings.chroma_host}:{settings.chroma_port}/api/v2/",
+        timeout=timeout,
+        trust_env=False,
     )
 
 
-def _chroma_client_settings():
-    import chromadb
-
-    return chromadb.HttpClient(
-        host=settings.chroma_host,
-        port=settings.chroma_port,
-    )
+def heartbeat() -> None:
+    with _client(timeout=3) as client:
+        client.get("heartbeat").raise_for_status()
 
 
-def index_chunks(
-    chunks: list[str],
-    doc_id: str,
-    filename: str,
-) -> int:
-    """Embed and store document chunks. Returns number of chunks stored."""
-    vs = get_vectorstore()
-    docs = [
-        Document(
-            page_content=chunk,
-            metadata={"doc_id": doc_id, "filename": filename, "chunk_index": i},
+@contextmanager
+def _collection():
+    with _client() as client:
+        result = (
+            client.post(
+                _COLLECTIONS, json={"name": settings.chroma_collection, "get_or_create": True}
+            )
+            .raise_for_status()
+            .json()
         )
-        for i, chunk in enumerate(chunks)
+        collection_id = UUID(result["id"])
+        config = result.get("configuration_json") or {}
+        space = (config.get("hnsw") or {}).get("space", "l2")
+        yield client, f"{_COLLECTIONS}/{collection_id}", space
+
+
+def index_chunks(chunks: list[str], doc_id: str, filename: str) -> int:
+    if not chunks:
+        return 0
+    embeddings = get_embeddings()
+    with _collection() as (client, path, _):
+        for start in range(0, len(chunks), 128):
+            batch = chunks[start : start + 128]
+            indices = range(start, start + len(batch))
+            client.post(
+                f"{path}/upsert",
+                json={
+                    "ids": [f"{doc_id}_{i}" for i in indices],
+                    "documents": batch,
+                    "embeddings": embeddings.embed_documents(batch),
+                    "metadatas": [
+                        {"doc_id": doc_id, "filename": filename, "chunk_index": i} for i in indices
+                    ],
+                },
+            ).raise_for_status()
+    logger.info("chunks_indexed", doc_id=doc_id, count=len(chunks))
+    return len(chunks)
+
+
+def _relevance(distance: float, space: str) -> float:
+    # Preserve the relevance conversion used by the previous LangChain adapter.
+    if space == "l2":
+        return 1 - distance / sqrt(2)
+    if space == "cosine":
+        return 1 - distance
+    if space == "ip":
+        return 1 - distance if distance > 0 else -distance
+    raise ValueError("Unsupported Chroma distance metric")
+
+
+def similarity_search(question: str, top_k: int) -> list[tuple[Document, float]]:
+    vector = get_embeddings().embed_query(question)
+    with _collection() as (client, path, space):
+        result = (
+            client.post(
+                f"{path}/query",
+                json={
+                    "query_embeddings": [vector],
+                    "n_results": top_k,
+                    "include": ["documents", "metadatas", "distances"],
+                },
+            )
+            .raise_for_status()
+            .json()
+        )
+    return [
+        (Document(page_content=text, metadata=meta), _relevance(distance, space))
+        for text, meta, distance in zip(
+            result["documents"][0], result["metadatas"][0], result["distances"][0], strict=True
+        )
     ]
-    ids = [f"{doc_id}_{i}" for i in range(len(docs))]
-    vs.add_documents(docs, ids=ids)
-    logger.info("chunks_indexed", doc_id=doc_id, count=len(docs))
-    return len(docs)
-
-
-def similarity_search(
-    question: str,
-    top_k: int,
-) -> list[tuple[Document, float]]:
-    """Return top-k documents with relevance scores."""
-    vs = get_vectorstore()
-    return vs.similarity_search_with_relevance_scores(question, k=top_k)
 
 
 def list_documents() -> list[dict]:
-    """Return deduplicated list of indexed documents."""
-    vs = get_vectorstore()
-    col = vs._collection
-    results = col.get(include=["metadatas"])
     seen: dict[str, dict] = {}
-    for meta in results["metadatas"]:
-        doc_id = str(meta.get("doc_id", "unknown"))
-        if doc_id not in seen:
-            seen[doc_id] = {"doc_id": doc_id, "filename": meta.get("filename", ""), "chunks": 0}
-        seen[doc_id]["chunks"] += 1
+    with _collection() as (client, path, _):
+        offset = 0
+        while True:
+            page = (
+                client.post(
+                    f"{path}/get", json={"include": ["metadatas"], "limit": 500, "offset": offset}
+                )
+                .raise_for_status()
+                .json()
+            )
+            rows = page["metadatas"]
+            for meta in rows:
+                doc_id = meta["doc_id"]
+                doc = seen.setdefault(
+                    doc_id, {"doc_id": doc_id, "filename": meta["filename"], "chunks": 0}
+                )
+                doc["chunks"] += 1
+            if len(rows) < 500:
+                break
+            offset += len(rows)
     return list(seen.values())
 
 
 def delete_document(doc_id: str) -> int:
-    """Delete all chunks for a document. Returns chunks removed."""
-    vs = get_vectorstore()
-    col = vs._collection
-    results = col.get(where={"doc_id": doc_id}, include=["metadatas"])
-    ids = results.get("ids", [])
-    if ids:
-        col.delete(ids=ids)
-    logger.info("document_deleted", doc_id=doc_id, chunks_removed=len(ids))
-    return len(ids)
+    removed = 0
+    with _collection() as (client, path, _):
+        while True:
+            page = (
+                client.post(
+                    f"{path}/get", json={"where": {"doc_id": doc_id}, "include": [], "limit": 500}
+                )
+                .raise_for_status()
+                .json()
+            )
+            ids = page["ids"]
+            if ids:
+                client.post(f"{path}/delete", json={"ids": ids}).raise_for_status()
+                removed += len(ids)
+            if len(ids) < 500:
+                break
+    logger.info("document_deleted", doc_id=doc_id, chunks_removed=removed)
+    return removed
