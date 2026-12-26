@@ -59,7 +59,7 @@ def list_documents() -> list[dict]:
     results = col.get(include=["metadatas"])
     seen: dict[str, dict] = {}
     for meta in results["metadatas"]:
-        doc_id = meta.get("doc_id", "unknown")
+        doc_id = str(meta.get("doc_id", "unknown"))
         if doc_id not in seen:
             seen[doc_id] = {"doc_id": doc_id, "filename": meta.get("filename", ""), "chunks": 0}
         seen[doc_id]["chunks"] += 1

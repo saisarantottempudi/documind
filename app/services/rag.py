@@ -59,7 +59,7 @@ def answer_question(question: str, top_k: int) -> QueryResponse:
     # Check cache first
     cached = cache.get_cached(question, top_k)
     if cached:
-        return QueryResponse(**cached, cached=True)
+        return QueryResponse.model_validate(cached).model_copy(update={"cached": True})
 
     # Similarity search
     results = vectorstore.similarity_search(question, top_k=top_k)
